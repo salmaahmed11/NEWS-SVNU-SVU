@@ -1,5 +1,4 @@
 fastapi
 numpy
 rank_bm25
-requests
 pydantic>=2
