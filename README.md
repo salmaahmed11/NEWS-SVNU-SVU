@@ -123,3 +123,4 @@ curl -X POST http://localhost:8001/ask -H "Content-Type: application/json" \
 Scores are not comparable between modes: `vector` is a cosine similarity (about 0.3 to 0.7), `keyword` is a BM25 score, and `hybrid` is a fusion score (about 0.03).
 
 To call the API from the internet while running on Kaggle, expose the port with a tunnel such as ngrok. The URL stops working when the session ends.
+# NEWS-SVNU-SVU
