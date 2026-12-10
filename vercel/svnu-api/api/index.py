@@ -1,5 +1,6 @@
 import json, re
 from pathlib import Path
+from typing import Literal, Optional
 
 import numpy as np
 from fastapi import FastAPI, HTTPException
@@ -70,33 +71,73 @@ doc_sets = [set(t) for t in doc_tokens]
 bm25 = BM25Okapi(doc_tokens)
 
 
-def search(query, top_k=3):
+UNI_CODE = {"gov": "حكومية", "ahli": "أهلية"}
+UNI_NAME = {"حكومية": "جامعة جنوب الوادي (حكومية)", "أهلية": "جامعة جنوب الوادي الأهلية"}
+
+
+def clean_date(d):
+    d = (d or "").strip()
+    return d if re.match(r"\d{4}-\d{2}-\d{2}", d) else None
+
+
+def clean_summary(r):
+    text = r["Summary"] or r["Full_Text"]
+    text = re.sub(r"^\s*عنوان الخبر:.*?\n", "", text)
+    text = re.sub(r"^\s*ملخص الخبر:\s*", "", text)
+    return " ".join(text.split())
+
+
+def search(query, top_k=3, university=None):
     q_terms = list(dict.fromkeys(tok(query)))
     if not q_terms:
         return []
     scores = bm25.get_scores(q_terms)
+    wanted = UNI_CODE.get(university)
     results, seen = [], set()
     for i in np.argsort(-scores):
         if scores[i] <= 0:
             break
         c = chunks[i]
-        if c["ID"] in seen:
+        if c["ID"] in seen or (wanted and c["University_Type"] != wanted):
             continue
         # the news must contain at least half of the question's words
         if len(set(q_terms) & doc_sets[i]) / len(q_terms) < 0.5:
             continue
         seen.add(c["ID"])
-        results.append({"id": c["ID"], "title": c["Title"], "university": c["University"],
-                        "university_type": c["University_Type"], "date": c["Date"],
-                        "link": c["Link"], "score": round(float(scores[i]), 4)})
+        r = news_by_id[c["ID"]]
+        results.append({
+            "rank": len(results) + 1,
+            "id": c["ID"],
+            "title": c["Title"],
+            "university": "gov" if c["University_Type"] == "حكومية" else "ahli",
+            "university_name": UNI_NAME[c["University_Type"]],
+            "university_type": c["University_Type"],
+            "date": clean_date(c["Date"]),
+            "summary": clean_summary(r),
+            "link": c["Link"],
+            "score": round(float(scores[i]), 4),
+        })
         if len(results) == top_k:
             break
     return results
 
 
-def lead(text, limit=350):
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
+def format_answer(r):
+    lines = [r["title"], f"الجامعة: {r['university_name']}"]
+    if r["date"]:
+        lines.append(f"التاريخ: {r['date']}")
+    lines += ["", r["summary"], "", f"الرابط: {r['link']}"]
+    return "\n".join(lines)
+
+
+def format_context(results):
+    blocks = []
+    for r in results:
+        head = f"[{r['rank']}] {r['title']} - {r['university_name']}"
+        if r["date"]:
+            head += f" - {r['date']}"
+        blocks.append(f"{head}\n{r['summary']}\nالرابط: {r['link']}")
+    return "\n\n".join(blocks)
 
 
 # ---------- API ----------
@@ -105,11 +146,29 @@ app = FastAPI(title="SVU & SVNU News Search")
 
 class AskRequest(BaseModel):
     question: str = Field(..., min_length=1)
+    university: Optional[Literal["gov", "ahli"]] = None   # optional filter
+    top_k: int = Field(3, ge=1, le=10)
 
 
 @app.get("/")
 def root():
-    return {"status": "ok", "endpoint": "POST /ask"}
+    return {
+        "status": "ok",
+        "what": "News search for South Valley University, Qena (public SVU and private SVNU). "
+                "POST a question, get the closest news items.",
+        "use": {"method": "POST", "path": "/ask",
+                "body": {"question": "مبادرة التبرع بالدم",
+                         "university": "gov or ahli (optional)", "top_k": "1-10 (optional, default 3)"},
+                "returns": {"found": "true/false", "answer": "the best news item, formatted",
+                            "results": "list of news items (title, university, date, summary, link, score)",
+                            "context": "the same results as plain text, for a caller that writes its own answer"}},
+        "health": "GET /health",
+    }
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "news": len(news), "chunks": len(chunks)}
 
 
 @app.post("/ask")
@@ -117,13 +176,18 @@ def ask(req: AskRequest):
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="question is empty")
-    results = search(question)
+    results = search(question, req.top_k, req.university)
     if not results:
-        return {"question": question, "answer": NO_ANSWER, "found": False, "sources": []}
-    top = results[0]
-    body = news_by_id[top["id"]]["Full_Text"]
-    if body.startswith(top["title"]):
-        body = body[len(top["title"]):].lstrip(" .")
-    return {"question": question,
-            "answer": f"{top['title']} ({top['date']}). {lead(body)}",
-            "found": True, "sources": results}
+        return {"question": question, "found": False, "count": 0, "answer": NO_ANSWER,
+                "results": [], "context": "", "sources": []}
+    return {
+        "question": question,
+        "found": True,
+        "count": len(results),
+        "answer": format_answer(results[0]),
+        "results": results,
+        "context": format_context(results),
+        # kept for older callers
+        "sources": [{k: r[k] for k in ("id", "title", "university_type", "date", "link", "score")}
+                    for r in results],
+    }
