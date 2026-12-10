@@ -1,0 +1,9 @@
+# Dependencies for the FastAPI version (api.py)
+pandas
+numpy
+torch
+sentence-transformers
+rank_bm25
+fastapi
+uvicorn
+pydantic>=2
