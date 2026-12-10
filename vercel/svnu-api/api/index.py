@@ -1,19 +1,15 @@
-import json, os, re
+import json, re
 from pathlib import Path
 
 import numpy as np
-import requests
 from fastapi import FastAPI, HTTPException
 from pydantic import BaseModel, Field
 from rank_bm25 import BM25Okapi
 
 DATA = Path(__file__).resolve().parent.parent / "data"
-HF_TOKEN = os.environ.get("HF_TOKEN", "")
-HF_URL = ("https://router.huggingface.co/hf-inference/models/"
-          "sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2/pipeline/feature-extraction")
-MIN_VECTOR_SCORE = 0.3
 NO_ANSWER = "مفيش خبر في أخبار الجامعة بيجاوب على السؤال ده."
 
+# ---------- load news + chunks ----------
 with open(DATA / "all_full_news.json", encoding="utf-8") as f:
     news = json.load(f)
 for r in news:
@@ -37,73 +33,62 @@ def chunk_text(text, size=100, overlap=20):
 
 chunks = []
 for r in news:
-    for i, piece in enumerate(chunk_text(r["Title"] + ". " + r["Full_Text"])):
+    for piece in chunk_text(r["Title"] + ". " + r["Full_Text"]):
         chunks.append({"ID": r["ID"], "University": r["University"],
                        "University_Type": r["University_Type"], "Title": r["Title"],
                        "Date": r["Date"], "Link": r["Link"], "Text": piece})
-
-embeddings = np.load(DATA / "chunk_embeddings.npy")
-assert len(embeddings) == len(chunks), "embeddings do not match data"
 news_by_id = {r["ID"]: r for r in news}
 
+# ---------- Arabic keyword search (BM25) ----------
 _PREFIXES = ("وال", "بال", "كال", "فال", "لل", "ال")
+_SUFFIXES = ("ات", "ون", "ين", "ه")
+STOP = set("في من على الى عن مع هل ما ماذا متى كيف اين هو هي هذا هذه ذلك التي الذي ان او كان يوم اليوم".split())
 
 
 def tok(text):
     text = re.sub(r"[\u064B-\u0652\u0640]", "", str(text))
-    text = re.sub(r"[إأآ]", "ا", text).replace("ى", "ي").replace("ة", "ه")
+    text = re.sub(r"[إأآ]", "ا", text).replace("ى", "ي").replace("ة", "ه").lower()
     out = []
-    for w in re.findall(r"\w+", text.lower()):
+    for w in re.findall(r"\w+", text):
+        if w in STOP:
+            continue
         for p in _PREFIXES:
-            if w.startswith(p) and len(w) - len(p) >= 3:
+            if w.startswith(p) and len(w) - len(p) >= 2:
                 w = w[len(p):]
+                break
+        for s in _SUFFIXES:
+            if w.endswith(s) and len(w) - len(s) >= 3:
+                w = w[:-len(s)]
                 break
         out.append(w)
     return out
 
 
-bm25 = BM25Okapi([tok(c["Text"]) for c in chunks])
+# title counted twice so title matches rank higher
+doc_tokens = [tok(c["Text"]) + tok(c["Title"]) * 2 for c in chunks]
+doc_sets = [set(t) for t in doc_tokens]
+bm25 = BM25Okapi(doc_tokens)
 
 
-def embed(query):
-    try:
-        r = requests.post(HF_URL, headers={"Authorization": f"Bearer {HF_TOKEN}"},
-                          json={"inputs": [query]}, timeout=20)
-        r.raise_for_status()
-        v = np.array(r.json()[0], dtype="float32")
-        if v.ndim == 2:
-            v = v.mean(axis=0)
-        return v / np.linalg.norm(v)
-    except Exception:
-        return None
-
-
-def hybrid(query, top_k=3, pool=100, k_rrf=60):
-    q = embed(query)
-    kw = bm25.get_scores(tok(query))
-    fused = np.zeros(len(chunks))
-    vec_max = 0.0
-    if q is not None:
-        vec = embeddings @ q
-        vec_max = float(vec.max())
-        for r, i in enumerate(np.argsort(-vec)[:pool]):
-            fused[i] += 1 / (k_rrf + r + 1)
-    for r, i in enumerate(np.argsort(-kw)[:pool]):
-        if kw[i] > 0:
-            fused[i] += 1 / (k_rrf + r + 1)
-    if vec_max < MIN_VECTOR_SCORE and kw.max() <= 0:
+def search(query, top_k=3):
+    q_terms = list(dict.fromkeys(tok(query)))
+    if not q_terms:
         return []
+    scores = bm25.get_scores(q_terms)
     results, seen = [], set()
-    for i in np.argsort(-fused):
-        if fused[i] <= 0:
+    for i in np.argsort(-scores):
+        if scores[i] <= 0:
             break
         c = chunks[i]
         if c["ID"] in seen:
             continue
+        # the news must contain at least half of the question's words
+        if len(set(q_terms) & doc_sets[i]) / len(q_terms) < 0.5:
+            continue
         seen.add(c["ID"])
         results.append({"id": c["ID"], "title": c["Title"], "university": c["University"],
                         "university_type": c["University_Type"], "date": c["Date"],
-                        "link": c["Link"], "score": round(float(fused[i]), 4)})
+                        "link": c["Link"], "score": round(float(scores[i]), 4)})
         if len(results) == top_k:
             break
     return results
@@ -114,6 +99,7 @@ def lead(text, limit=350):
     return text if len(text) <= limit else text[:limit].rsplit(" ", 1)[0] + "…"
 
 
+# ---------- API ----------
 app = FastAPI(title="SVU & SVNU News Search")
 
 
@@ -131,7 +117,7 @@ def ask(req: AskRequest):
     question = req.question.strip()
     if not question:
         raise HTTPException(status_code=400, detail="question is empty")
-    results = hybrid(question)
+    results = search(question)
     if not results:
         return {"question": question, "answer": NO_ANSWER, "found": False, "sources": []}
     top = results[0]
